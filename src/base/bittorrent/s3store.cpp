@@ -116,6 +116,15 @@ namespace
             if (!base) throw std::runtime_error("Invalid endpoint");
             if (field(f, "PathStyle") == "yes") base.virtual_style = false;
             client = std::make_unique<s3::Client>(base, &credentials);
+
+            // The SDK copies its per-client setting over the HTTP request's environment default.
+            QByteArray caBundle = qgetenv("AWS_CA_BUNDLE");
+            if (caBundle.isEmpty())
+                caBundle = qgetenv("SSL_CERT_FILE");
+            if (caBundle.isEmpty())
+                caBundle = qgetenv("CURL_CA_BUNDLE");
+            if (!caBundle.isEmpty())
+                client->SetSslCertFile(caBundle.toStdString());
         }
 
         bool test()
