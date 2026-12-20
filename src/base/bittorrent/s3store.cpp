@@ -66,6 +66,7 @@ namespace
     std::string pathFor(const Json &config)
     {
         if (field(config, "Mode").empty()) return {};
+        if (!qEnvironmentVariableIsEmpty("MEDIA_LIBRARIES")) return "/libraries";
         const auto identity = field(config, "Endpoint") + "\n" + field(config, "Bucket") + "\n" + field(config, "Prefix");
         const auto hash = QCryptographicHash::hash(QByteArray::fromStdString(identity), QCryptographicHash::Sha256);
         return location.toStdString() + "/store-" + hash.left(12).toHex().toStdString() + "/objects";
@@ -151,6 +152,23 @@ namespace
     };
     std::unique_ptr<Bucket> bucket;
 
+    // Route refs, pending parts and immutable payloads by the same library ID.
+    std::map<std::string, std::unique_ptr<Bucket>> libraries;
+
+    std::string library(const std::string &key)
+    {
+        const auto first = key.find('/');
+        const auto last = key.find('/', first + 1);
+        if (first == std::string::npos || last == std::string::npos || !safe(key))
+            throw std::runtime_error("Missing library category");
+        return key.substr(first + 1, last - first - 1);
+    }
+
+    Bucket *store(const std::string &key)
+    {
+        return libraries.empty() ? bucket.get() : libraries.at(library(key)).get();
+    }
+
     void save(const QString &path, const QByteArray &data)
     {
         QSaveFile file(path);
@@ -196,6 +214,20 @@ namespace
         {
             if (QFile::exists(QString::fromStdString(root))) throw std::runtime_error("Path exists on disk");
             bucket = std::make_unique<Bucket>(saved);
+            const auto configPath = qEnvironmentVariable("MEDIA_LIBRARIES");
+            if (!configPath.isEmpty())
+            {
+                const auto config = Json::parse(load(configPath).toStdString());
+                for (const auto &[id, settings] : config.items())
+                {
+                    if (!valid(settings) || field(settings, "Prefix") != "refs" || field(settings, "Mode") != "primary")
+                        throw std::runtime_error("Invalid library");
+                    auto target = std::make_unique<Bucket>(settings);
+                    if (!target->test()) throw std::runtime_error("Library unavailable");
+                    libraries.emplace(id, std::move(target));
+                }
+                if (libraries.empty() || bucket->prefix != "refs/") throw std::runtime_error("No libraries configured");
+            }
             if (qEnvironmentVariable("MEDIA_PRIMARY_REQUIRED") == u"1" && bucket->test()) result["primaryReady"] = "yes";
         }
         return result;
@@ -284,9 +316,13 @@ namespace
     {
         Size size = 0;
         std::string tag;
+        std::string object;
+        std::string referenceTag;
         qint64 modified = 0;
         bool operator==(const Info &) const = default;
     };
+
+    int get(const std::string &, const std::string &, size_t, size_t, char *);
 
     int statPath(const std::string &path, Info &out)
     {
@@ -301,9 +337,21 @@ namespace
             return 0;
         }
         s3::StatObjectArgs args;
-        args.bucket = bucket->name;
         args.object = bucket->key(path);
-        const auto response = bucket->client->StatObject(args);
+        auto *target = store(args.object);
+        args.bucket = target->name;
+        if (!libraries.empty())
+        {
+            const auto ref = target->client->StatObject(args);
+            if (!ref) return ref.status_code == 404 ? -ENOENT : -EIO;
+            out.referenceTag = "\"" + ref.etag + "\"";
+            std::string id(64, '0');
+            if (ref.size != 64 || get(args.object, out.referenceTag, 0, 64, id.data())
+                || id.find_first_not_of("0123456789abcdef") != std::string::npos) return -EIO;
+            out.object = "objects/" + library(args.object) + "/" + id;
+            args.object = out.object;
+        }
+        const auto response = target->client->StatObject(args);
         if (!response) return response.status_code == 404 ? -ENOENT : -EIO;
         out.size = response.size;
         out.tag = "\"" + response.etag + "\"";
@@ -313,7 +361,7 @@ namespace
     int get(const std::string &key, const std::string &tag, size_t offset, size_t length, char *dest)
     {
         s3::GetObjectArgs args;
-        args.bucket = bucket->name;
+        args.bucket = store(key)->name;
         args.object = key;
         args.match_etag = tag;
         args.offset = &offset;
@@ -326,7 +374,7 @@ namespace
             received += data.datachunk.size();
             return true;
         };
-        return bucket->client->GetObject(args) && received == length ? 0 : -EIO;
+        return store(key)->client->GetObject(args) && received == length ? 0 : -EIO;
     }
 
     // Consecutive libtorrent blocks usually belong to the same range. Bound
@@ -353,15 +401,15 @@ namespace
     int erase(const std::string &key, const std::string &tag = {})
     {
         s3::RemoveObjectArgs args;
-        args.bucket = bucket->name;
+        args.bucket = store(key)->name;
         args.object = key;
         if (!tag.empty()) args.extra_headers.Add("If-Match", tag);
-        return bucket->client->RemoveObject(args) ? 0 : -EIO;
+        return store(key)->client->RemoveObject(args) ? 0 : -EIO;
     }
 
     // One part in memory, with larger parts only when needed for S3's part count.
     using Reader = std::function<int(Size, char *, Size)>;
-    int publish(const std::string &key, Size size, const std::string &tag, const Reader &read)
+    int put(const std::string &key, Size size, const std::string &tag, const Reader &read)
     {
         const Size step = Block * (1 + (std::max<Size>(1, size) - 1) / (10000 * Block));
         if (step > (5LL << 30)) return -EFBIG;
@@ -375,18 +423,18 @@ namespace
         {
             if (read(0, buffer.data(), size)) return -EIO;
             s3::PutObjectApiArgs put {};
-            put.bucket = bucket->name;
+            put.bucket = store(key)->name;
             put.object = key;
             put.buf = buffer.data();
             put.size = size;
             put.data = std::string_view(put.buf, size);
             guard(put.extra_headers);
-            return bucket->client->BaseClient::PutObject(put) ? 0 : -EIO;
+            return store(key)->client->BaseClient::PutObject(put) ? 0 : -EIO;
         }
         s3::CreateMultipartUploadArgs init;
-        init.bucket = bucket->name;
+        init.bucket = store(key)->name;
         init.object = key;
-        const auto upload = bucket->client->CreateMultipartUpload(init);
+        const auto upload = store(key)->client->CreateMultipartUpload(init);
         if (!upload) return -EIO;
         s3::CompleteMultipartUploadArgs finish;
         finish.bucket = init.bucket;
@@ -407,20 +455,39 @@ namespace
                 part.buf = buffer.data();
                 part.data = std::string_view(part.buf, count);
                 part.part_size = count;
-                const auto result = bucket->client->UploadPart(part);
+                const auto result = store(key)->client->UploadPart(part);
                 if (!result) throw std::runtime_error("Part failed");
                 finish.parts.emplace_back(part.part_number, result.etag);
             }
-            if (bucket->client->CompleteMultipartUpload(finish)) return 0;
+            if (store(key)->client->CompleteMultipartUpload(finish)) return 0;
         }
         catch (const std::exception &) {}
         s3::AbortMultipartUploadArgs abort;
         abort.bucket = init.bucket;
         abort.object = key;
         abort.upload_id = upload.upload_id;
-        bucket->client->AbortMultipartUpload(abort);
+        store(key)->client->AbortMultipartUpload(abort);
         return -EIO;
     }
+    int linkObject(const std::string &key, const std::string &id, const std::string &expected)
+    {
+        if (id.size() != 64) return -EINVAL;
+        return put(key, 64, expected, [&](Size, char *out, Size n)
+        {
+            std::memcpy(out, id.data(), n);
+            return 0;
+        });
+    }
+
+    int publish(const std::string &key, Size size, const Info &previous, const Reader &read)
+    {
+        if (libraries.empty()) return put(key, size, previous.tag, read);
+        const auto id = nonce();
+        const auto object = "objects/" + library(key) + "/" + id;
+        if (put(object, size, {}, read)) return -EIO;
+        return linkObject(key, id, previous.referenceTag);
+    }
+
 }
 
 struct S3Store::File::State
@@ -440,8 +507,8 @@ struct S3Store::File::State
     int stage()
     {
         if (!dirty) return 0;
-        const auto temp = bucket->prefix + ".media-pending/" + nonce();
-        const int err = publish(temp, Block, {}, [&](Size, char *out, Size n)
+        const auto temp = (libraries.empty() ? bucket->prefix + ".media-pending/" : "pending/" + library(key) + "/") + nonce();
+        const int err = put(temp, Block, {}, [&](Size, char *out, Size n)
         {
             std::memcpy(out, data.constData(), n);
             return 0;
@@ -467,7 +534,7 @@ struct S3Store::File::State
             else
             {
                 const Size available = std::clamp<Size>(original.size - pos, 0, n);
-                if (available && readOriginal(key, original, pos, out, available)) return -EIO;
+                if (available && readOriginal(original.object.empty() ? key : original.object, original, pos, out, available)) return -EIO;
                 std::memset(out + available, 0, n - available);
             }
             count -= n;
@@ -481,7 +548,7 @@ struct S3Store::File::State
     {
         if (key.empty()) return !local.isWritable() || local.flush() ? 0 : -EIO;
         if (!changed) return 0;
-        const int err = publish(key, length, original.tag, [this](Size pos, char *out, Size n) { return fetch(pos, out, n); });
+        const int err = publish(key, length, original, [this](Size pos, char *out, Size n) { return fetch(pos, out, n); });
         if (err) return err;
         for (const auto &[offset, temp] : staged) erase(temp);
         staged.clear();
@@ -627,6 +694,17 @@ int S3Store::relocate(const std::vector<Move> &moves, Conflict conflict, bool &r
     QByteArray buffer(Window, Qt::Uninitialized);
     for (auto &[move, source, target] : jobs)
     {
+        if (!libraries.empty() && remote(move.from) && remote(move.to))
+        {
+            const auto destination = bucket->key(move.to);
+            if (library(destination) != library(source.object)) return -EXDEV;
+            if (linkObject(destination, source.object.substr(source.object.rfind('/') + 1), target.referenceTag))
+                return -EIO;
+            Info linked;
+            if (statPath(move.to, linked) || linked.object != source.object || linked.tag != source.tag) return -EIO;
+            target = linked;
+            continue;
+        }
         File input(move.from);
         QCryptographicHash digest(QCryptographicHash::Sha256);
         const auto copy = [&](Size offset, char *out, Size n)
@@ -644,7 +722,7 @@ int S3Store::relocate(const std::vector<Move> &moves, Conflict conflict, bool &r
         };
         if (remote(move.to))
         {
-            if (publish(bucket->key(move.to), source.size, target.tag, copy)) return -EIO;
+            if (publish(bucket->key(move.to), source.size, target, copy)) return -EIO;
         }
         else
         {
@@ -683,7 +761,7 @@ int S3Store::relocate(const std::vector<Move> &moves, Conflict conflict, bool &r
     {
         const auto &path = job.move.from;
         Info current;
-        const int result = remote(path) ? erase(bucket->key(path), job.source.tag)
+        const int result = remote(path) ? erase(bucket->key(path), libraries.empty() ? job.source.tag : job.source.referenceTag)
             : (statPath(path, current) || current != job.source) ? -EIO : remove(path);
         if (result) qWarning("Verified torrent move left a source file behind");
     }

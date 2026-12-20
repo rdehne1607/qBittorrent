@@ -2916,9 +2916,30 @@ LoadTorrentParams SessionImpl::initLoadTorrentParams(const AddTorrentParams &add
 }
 
 // Add a torrent to the BitTorrent session
-bool SessionImpl::addTorrent_impl(const TorrentDescriptor &torrentDescr, const AddTorrentParams &addTorrentParams)
+bool SessionImpl::addTorrent_impl(const TorrentDescriptor &torrentDescr, const AddTorrentParams &requested)
 {
     Q_ASSERT(isRestored());
+
+    AddTorrentParams addTorrentParams = requested;
+    if (!qEnvironmentVariableIsEmpty("MEDIA_LIBRARIES"))
+    {
+        const auto libraries = qEnvironmentVariable("MEDIA_LIBRARY_TAGS").split(u',', Qt::SkipEmptyParts);
+        QString category = requested.category;
+        for (const Tag &tag : requested.tags)
+        {
+            const QString name = tag.toString();
+            if (!libraries.contains(name)) continue;
+            if (!category.isEmpty() && category != name) return false;
+            category = name;
+        }
+        if (!libraries.contains(category)) return false;
+        addTorrentParams.category = category;
+        addTorrentParams.tags.insert(Tag(category));
+        addTorrentParams.useAutoTMM = false;
+        addTorrentParams.savePath = Path(u"/libraries/"_s + category + u"/downloads/qbittorrent"_s);
+        addTorrentParams.useDownloadPath = true;
+        addTorrentParams.downloadPath = Path(u"/config/incomplete/"_s + category);
+    }
 
     const bool hasMetadata = (torrentDescr.info().has_value());
     const auto infoHash = torrentDescr.infoHash();
