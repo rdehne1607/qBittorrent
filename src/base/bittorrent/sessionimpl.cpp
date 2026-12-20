@@ -2924,15 +2924,27 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &torrentDescr, const A
     if (!qEnvironmentVariableIsEmpty("MEDIA_LIBRARIES"))
     {
         const auto libraries = qEnvironmentVariable("MEDIA_LIBRARY_TAGS").split(u',', Qt::SkipEmptyParts);
+        const QString fallback = qEnvironmentVariable("MEDIA_MISC_CATEGORY");
         QString category = requested.category;
+        bool ambiguous = false;
         for (const Tag &tag : requested.tags)
         {
             const QString name = tag.toString();
             if (!libraries.contains(name)) continue;
-            if (!category.isEmpty() && category != name) return false;
+            if (!category.isEmpty() && category != name) ambiguous = true;
             category = name;
         }
-        if (!libraries.contains(category)) return false;
+        if (ambiguous || category.isEmpty() || !libraries.contains(category))
+        {
+            if (fallback.isEmpty() || !libraries.contains(fallback)) return false;
+            category = fallback;
+            // Remove conflicting routing tags but retain unrelated user labels.
+            addTorrentParams.tags.clear();
+            for (const Tag &tag : requested.tags)
+            {
+                if (!libraries.contains(tag.toString())) addTorrentParams.tags.insert(tag);
+            }
+        }
         addTorrentParams.category = category;
         addTorrentParams.tags.insert(Tag(category));
         addTorrentParams.useAutoTMM = false;
