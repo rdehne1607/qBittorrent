@@ -108,6 +108,7 @@
 
 #ifndef DISABLE_WEBUI
 #include "webui/webui.h"
+#include "webui/webapplication.h"
 #ifdef DISABLE_GUI
 #include "base/utils/password.h"
 #endif
@@ -913,6 +914,14 @@ int Application::exec()
     Net::ProxyConfigurationManager::initInstance();
     Net::DownloadManager::initInstance();
 
+#ifndef DISABLE_WEBUI
+    if (!WebApplication::initializeStorage())
+    {
+        qCritical("Required direct S3 storage is unavailable. Check the embedded SDK and S3 settings.");
+        return 1;
+    }
+#endif
+
     BitTorrent::Session::initInstance();
 
 #ifndef DISABLE_GUI
@@ -1505,6 +1514,9 @@ void Application::cleanup()
     delete m_addTorrentManager;
 #endif
     BitTorrent::Session::freeInstance();
+#ifndef DISABLE_WEBUI
+    WebApplication::flushStorage();
+#endif
     Net::ReverseResolution::freeInstance();
     Net::GeoIPManager::freeInstance();
     Net::DownloadManager::freeInstance();

@@ -1,0 +1,4 @@
+FROM docker.io/library/alpine:3.23 AS torrent
+RUN apk add --no-cache build-base linux-headers cmake ninja pkgconf curl-dev openssl-dev zlib-dev inih-dev pugixml-dev nlohmann-json boost-dev qt6-qtbase-dev qt6-qttools-dev libtorrent-rasterbar-dev git
+RUN apk add --no-cache qt6-qtbase-private-dev inih-inireader-dev
+USER 1000:1000

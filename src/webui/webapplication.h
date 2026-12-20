@@ -82,6 +82,8 @@ class WebApplication final : public ApplicationComponent<QObject>
     Q_DISABLE_COPY_MOVE(WebApplication)
 
 public:
+    static bool initializeStorage();
+    static void flushStorage();
     explicit WebApplication(IApplication *app, QObject *parent = nullptr);
     ~WebApplication() override;
 
@@ -94,6 +96,9 @@ public:
     void setPasswordHash(const QByteArray &passwordHash);
 
 private:
+    enum class OAuthResult { None, Browser, Service };
+    void processAuthorizedRequest(const Http::Request &request, const Http::Environment &env, Http::ResponseWriter &responseWriter, OAuthResult result);
+    QString m_oauthSessionId;
     QString clientId() const;
     ISession *session() override;
     void sessionStart() override;

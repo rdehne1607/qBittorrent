@@ -40,35 +40,37 @@
 #include <libtorrent/pread_disk_io.hpp>
 #endif
 #include <libtorrent/session.hpp>
+#include "objectstorage.h"
 
 std::unique_ptr<lt::disk_interface> customDiskIOConstructor(
         lt::io_context &ioContext, const lt::settings_interface &settings, lt::counters &counters)
 {
-    return std::make_unique<CustomDiskIOThread>(lt::default_disk_io_constructor(ioContext, settings, counters));
+    return std::make_unique<CustomDiskIOThread>(ioContext, lt::default_disk_io_constructor(ioContext, settings, counters));
 }
 
 std::unique_ptr<lt::disk_interface> customPosixDiskIOConstructor(
         lt::io_context &ioContext, const lt::settings_interface &settings, lt::counters &counters)
 {
-    return std::make_unique<CustomDiskIOThread>(lt::posix_disk_io_constructor(ioContext, settings, counters));
+    return std::make_unique<CustomDiskIOThread>(ioContext, lt::posix_disk_io_constructor(ioContext, settings, counters));
 }
 
 std::unique_ptr<lt::disk_interface> customMMapDiskIOConstructor(
         lt::io_context &ioContext, const lt::settings_interface &settings, lt::counters &counters)
 {
-    return std::make_unique<CustomDiskIOThread>(lt::mmap_disk_io_constructor(ioContext, settings, counters));
+    return std::make_unique<CustomDiskIOThread>(ioContext, lt::mmap_disk_io_constructor(ioContext, settings, counters));
 }
 
 #if LIBTORRENT_VERSION_NUM >= 20100
 std::unique_ptr<lt::disk_interface> customPreadDiskIOConstructor(
         lt::io_context &ioContext, const lt::settings_interface &settings, lt::counters &counters)
 {
-    return std::make_unique<CustomDiskIOThread>(lt::pread_disk_io_constructor(ioContext, settings, counters));
+    return std::make_unique<CustomDiskIOThread>(ioContext, lt::pread_disk_io_constructor(ioContext, settings, counters));
 }
 #endif
 
-CustomDiskIOThread::CustomDiskIOThread(std::unique_ptr<libtorrent::disk_interface> nativeDiskIOThread)
-    : m_nativeDiskIO {std::move(nativeDiskIOThread)}
+CustomDiskIOThread::CustomDiskIOThread(lt::io_context &context, std::unique_ptr<libtorrent::disk_interface> nativeDiskIOThread)
+    : m_context {context}
+    , m_nativeDiskIO {std::move(nativeDiskIOThread)}
 {
 }
 
@@ -86,11 +88,27 @@ lt::storage_holder CustomDiskIOThread::new_torrent(const lt::storage_params &sto
 #endif
         .filePriorities = storageParams.priorities
     };
+    if (S3Store::enabled())
+    {
+        if (!m_worker)
+            m_worker = std::make_unique<boost::asio::thread_pool>(1);
+        const lt::storage_index_t id = storageHolder;
+        m_objects[id] = std::make_shared<ObjectStorage>(storageParams);
+        m_holders[id] = std::make_shared<lt::storage_holder>(std::move(storageHolder));
+        return lt::storage_holder(id, *this);
+    }
     return storageHolder;
 }
 
 void CustomDiskIOThread::remove_torrent(lt::storage_index_t storage)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        m_storageData.remove(storage);
+        m_objects.remove(storage);
+        m_holders.remove(storage);
+        return;
+    }
     m_nativeDiskIO->remove_torrent(storage);
 }
 
@@ -98,6 +116,20 @@ void CustomDiskIOThread::async_read(lt::storage_index_t storage, const lt::peer_
                                     , std::function<void (lt::disk_buffer_holder, const lt::storage_error &)> handler
                                     , lt::disk_job_flags_t flags)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([obj, peerRequest, handler = std::move(handler)]
+        {
+            auto data = std::make_unique<char[]>(peerRequest.length);
+            lt::file_index_t fileIndex {-1};
+            const int result = obj->transfer(peerRequest, data.get(), false, &fileIndex);
+            return [data = std::move(data), peerRequest, handler, result, fileIndex]() mutable
+            {
+                handler(result ? lt::disk_buffer_holder() : ObjectStorage::buffer(data.release(), peerRequest.length), ObjectStorage::error(result, fileIndex));
+            };
+        });
+        return;
+    }
     m_nativeDiskIO->async_read(storage, peerRequest, std::move(handler), flags);
 }
 
@@ -105,6 +137,23 @@ bool CustomDiskIOThread::async_write(lt::storage_index_t storage, const lt::peer
                                      , const char *buf, std::shared_ptr<lt::disk_observer> diskObserver
                                      , std::function<void (const lt::storage_error &)> handler, lt::disk_job_flags_t flags)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        const bool throttle = (++obj->queued >= 128);
+        submit([obj, peerRequest, data = std::vector<char>(buf, buf + peerRequest.length), diskObserver, throttle, handler = std::move(handler)]() mutable
+        {
+            lt::file_index_t fileIndex {-1};
+            const int result = obj->transfer(peerRequest, data.data(), true, &fileIndex);
+            --obj->queued;
+            return [handler, result, fileIndex, throttle, diskObserver]
+            {
+                handler(ObjectStorage::error(result, fileIndex, true));
+                if (throttle && diskObserver)
+                    diskObserver->on_disk();
+            };
+        });
+        return throttle;
+    }
     return m_nativeDiskIO->async_write(storage, peerRequest, buf, std::move(diskObserver), std::move(handler), flags);
 }
 
@@ -112,6 +161,33 @@ void CustomDiskIOThread::async_hash(lt::storage_index_t storage, lt::piece_index
                                     , lt::span<lt::sha256_hash> hash, lt::disk_job_flags_t flags
                                     , std::function<void (lt::piece_index_t, const lt::sha1_hash &, const lt::storage_error &)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([obj, piece, hash, flags, handler = std::move(handler)]
+        {
+            lt::hasher sha1;
+            const int bytes = obj->files.piece_size(piece);
+            const int v2Size = hash.empty() ? 0 : obj->files.piece_size2(piece);
+            lt::file_index_t fileIndex {-1};
+            char block[lt::default_block_size];
+            int result = 0;
+            for (int offset = 0; offset < bytes; offset += lt::default_block_size)
+            {
+                const int size = std::min(bytes - offset, lt::default_block_size);
+                result = obj->transfer({piece, offset, size}, block, false, &fileIndex);
+                if (result < 0)
+                    break;
+                if (flags & lt::disk_interface::v1_hash)
+                    sha1.update(block, size);
+                if ((offset < v2Size) && (offset / lt::default_block_size < hash.size()))
+                    hash[offset / lt::default_block_size] = lt::hasher256(block, std::min(size, v2Size - offset)).final();
+            }
+            if (!result && (flags & lt::disk_interface::flush_piece))
+                result = obj->close();
+            return [piece, digest = sha1.final(), handler, result, fileIndex] { handler(piece, digest, ObjectStorage::error(result, fileIndex)); };
+        });
+        return;
+    }
     m_nativeDiskIO->async_hash(storage, piece, hash, flags, std::move(handler));
 }
 
@@ -119,12 +195,46 @@ void CustomDiskIOThread::async_hash2(lt::storage_index_t storage, lt::piece_inde
                                      , int offset, lt::disk_job_flags_t flags
                                      , std::function<void (lt::piece_index_t, const lt::sha256_hash &, const lt::storage_error &)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([obj, piece, offset, handler = std::move(handler)]
+        {
+            lt::file_index_t fileIndex {-1};
+            char block[lt::default_block_size];
+            const int size = std::min(obj->files.piece_size2(piece) - offset, lt::default_block_size);
+            const int result = (size > 0) ? obj->transfer({piece, offset, size}, block, false, &fileIndex) : -EINVAL;
+            const auto digest = result ? lt::sha256_hash() : lt::hasher256(block, size).final();
+            return [piece, digest, handler, result, fileIndex] { handler(piece, digest, ObjectStorage::error(result, fileIndex)); };
+        });
+        return;
+    }
     m_nativeDiskIO->async_hash2(storage, piece, offset, flags, std::move(handler));
 }
 
 void CustomDiskIOThread::async_move_storage(lt::storage_index_t storage, std::string path, lt::move_flags_t flags
                                             , std::function<void (lt::status_t, const std::string &, const lt::storage_error &)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([this, storage, obj, path, flags, handler = std::move(handler)]
+        {
+            bool recheck = false;
+            const int result = obj->move(path, flags, recheck);
+            return [this, storage, path, recheck, result, handler]
+            {
+                if (!result && m_storageData.contains(storage)) m_storageData[storage].savePath = Path(path);
+#if LIBTORRENT_VERSION_NUM < 20100
+                using Status = lt::status_t;
+#else
+                using Status = lt::disk_status;
+#endif
+                const auto status = result == -EEXIST ? Status::file_exist : result ? Status::fatal_disk_error
+                    : recheck ? Status::need_full_check : Status::no_error;
+                handler(status, path, ObjectStorage::error(result));
+            };
+        });
+        return;
+    }
     const Path newSavePath {path};
 
     if (flags == lt::move_flags_t::dont_replace)
@@ -146,6 +256,15 @@ void CustomDiskIOThread::async_move_storage(lt::storage_index_t storage, std::st
 
 void CustomDiskIOThread::async_release_files(lt::storage_index_t storage, std::function<void ()> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([obj, handler = std::move(handler)]
+        {
+            obj->close();
+            return [handler] { if (handler) handler(); };
+        });
+        return;
+    }
     m_nativeDiskIO->async_release_files(storage, std::move(handler));
 }
 
@@ -153,18 +272,41 @@ void CustomDiskIOThread::async_check_files(lt::storage_index_t storage, const lt
                                            , lt::aux::vector<std::string, lt::file_index_t> links
                                            , std::function<void (lt::status_t, const lt::storage_error &)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        boost::asio::post(m_context, [handler = std::move(handler)] { handler(lt::status_t::need_full_check, {}); });
+        return;
+    }
     handleCompleteFiles(storage, m_storageData[storage].savePath);
     m_nativeDiskIO->async_check_files(storage, resume_data, std::move(links), std::move(handler));
 }
 
 void CustomDiskIOThread::async_stop_torrent(lt::storage_index_t storage, std::function<void ()> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([obj, handler = std::move(handler)]
+        {
+            obj->close();
+            return [handler] { if (handler) handler(); };
+        });
+        return;
+    }
     m_nativeDiskIO->async_stop_torrent(storage, std::move(handler));
 }
 
 void CustomDiskIOThread::async_rename_file(lt::storage_index_t storage, lt::file_index_t index, std::string name
                                            , std::function<void (const std::string &, lt::file_index_t, const lt::storage_error &)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([obj, index, name, handler = std::move(handler)]
+        {
+            const int result = obj->renameFile(index, name);
+            return [handler, index, name, result] { handler(name, index, ObjectStorage::error(result)); };
+        });
+        return;
+    }
     m_nativeDiskIO->async_rename_file(storage, index, name
             , [=, this, handler = std::move(handler)](const std::string &name, lt::file_index_t index, const lt::storage_error &error)
     {
@@ -181,12 +323,26 @@ void CustomDiskIOThread::async_rename_file(lt::storage_index_t storage, lt::file
 void CustomDiskIOThread::async_delete_files(lt::storage_index_t storage, lt::remove_flags_t options
                                             , std::function<void (const lt::storage_error &)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([obj, options, handler = std::move(handler)]
+        {
+            const int result = (options & lt::session_handle::delete_files) ? obj->removeFiles() : obj->close();
+            return [handler, result] { handler(ObjectStorage::error(result)); };
+        });
+        return;
+    }
     m_nativeDiskIO->async_delete_files(storage, options, std::move(handler));
 }
 
 void CustomDiskIOThread::async_set_file_priority(lt::storage_index_t storage, lt::aux::vector<lt::download_priority_t, lt::file_index_t> priorities
                                                  , std::function<void (const lt::storage_error &, lt::aux::vector<lt::download_priority_t, lt::file_index_t>)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        boost::asio::post(m_context, [priorities, handler = std::move(handler)] { handler({}, priorities); });
+        return;
+    }
     m_nativeDiskIO->async_set_file_priority(storage, std::move(priorities)
             , [=, this, handler = std::move(handler)](const lt::storage_error &error, const lt::aux::vector<lt::download_priority_t, lt::file_index_t> &priorities)
     {
@@ -198,6 +354,11 @@ void CustomDiskIOThread::async_set_file_priority(lt::storage_index_t storage, lt
 void CustomDiskIOThread::async_clear_piece(lt::storage_index_t storage, lt::piece_index_t index
                                            , std::function<void (lt::piece_index_t)> handler)
 {
+    if (auto obj = m_objects.value(storage))
+    {
+        submit([handler = std::move(handler), index] { return [handler, index] { handler(index); }; });
+        return;
+    }
     m_nativeDiskIO->async_clear_piece(storage, index, std::move(handler));
 }
 
@@ -213,6 +374,12 @@ std::vector<lt::open_file_state> CustomDiskIOThread::get_status(lt::storage_inde
 
 void CustomDiskIOThread::abort(bool wait)
 {
+    if (wait && m_worker)
+    {
+        m_worker->join();
+        for (const auto &obj : std::as_const(m_objects))
+            obj->close();
+    }
     m_nativeDiskIO->abort(wait);
 }
 

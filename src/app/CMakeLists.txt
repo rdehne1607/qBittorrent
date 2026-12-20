@@ -193,3 +193,8 @@ if (MSVC)
         OPTIONAL
     )
 endif()
+
+
+qt_add_resources(qbt_app "media_settings" PREFIX "/media"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/../webui/media_settings"
+    FILES "../webui/media_settings/settings.html" "../webui/media_settings/settings.js")

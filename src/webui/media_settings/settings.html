@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storage and OAuth</title>
+<style>
+:root{color-scheme:dark;font:16px/1.5 system-ui;background:#111820;color:#e3e9ef}
+body{max-width:850px;margin:auto;padding:3vw}h1{font-size:2rem;margin:0}h2{font-size:1.2rem;margin:0 0 .6rem}
+section,footer{background:#19232e;border:1px solid #354556;border-radius:12px;margin:18px 0;padding:22px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:16px}
+label,small,p{color:#b9c9d8}label{display:block;font-size:.91rem}
+input,select,textarea,button{box-sizing:border-box;color:inherit;font:inherit;background:#0f1720;border:1px solid #46596b;border-radius:6px;padding:.68em}
+input,select,textarea{display:block;width:100%;margin-top:5px;color:white}input[type=checkbox]{display:inline;width:auto}
+button{cursor:pointer;margin:6px 8px 0 0}button.primary{background:#72e1bd;color:#0c2824;font-weight:650}
+button:hover{border-color:#72e1bd}code,output{color:#83e5c5;overflow-wrap:anywhere}strong{color:#ffbe82}
+footer{position:sticky;bottom:0}footer output{display:block}#error{display:block;color:#ffb199}#objects{max-height:12em;overflow:auto}
+</style><script src="media-settings.js" defer></script></head>
+<body><small id="app">ADMINISTRATION</small><h1>Storage and OAuth</h1>
+<section id="entry"><h2>Unlock settings</h2><p>Use the administrator key from this instance’s private <code>admin.key</code> file.</p>
+<label>Administrator key<input id="key" type="password" autocomplete="off"></label><button id="unlock" class="primary">Unlock</button></section>
+<main hidden>
+<section><h2>S3 storage</h2><p id="tip"></p>
+<label>Storage mode<select id="Mode"><option value="">Local only</option><option value="primary">Primary S3 · read and write</option><option value="primary-ro">Primary S3 · read only</option></select></label>
+<p id="legacy">Choose a primary mode to enable direct object storage.</p>
+<p id="primary" hidden>Reads request only the needed ranges. Writes publish on sync or close. Renames and deletions change the bucket. Use one writer per prefix and enable versioning. Restart after saving, then select the displayed path in the application.</p>
+<div class="grid" id="storage"></div>
+<p>Use the path below in the application’s folder settings after storage is ready.</p><code id="path"></code>
+<p><strong id="storeState"></strong></p><p id="storageError"></p>
+<p><button id="test">Test connection</button><button id="flush" hidden>Flush primary writes</button></p>
+
+</section>
+<section><h2>OAuth · Service access</h2><p>Use a confidential machine-only registration. Allowed clients receive full API access. Separate client IDs with commas.</p><div class="grid" id="service"></div></section>
+<section><h2>OAuth · Browser login</h2><p id="loginHelp"></p><div class="grid" id="login"></div></section>
+<section id="scimPanel" hidden><h2>SCIM 2.0 · Jellyfin</h2>
+<label>Configuration<select id="SCIM_MODE"><option value="">Use server configuration</option><option value="disabled">Disabled</option><option value="enabled">Enabled</option></select></label>
+<p>For inbound user and group provisioning, register the server URL followed by <code>/scim/v2</code> and set a separate provisioning token. For imports, enter a directory URL and either a read token or OAuth scope. Set role mappings in scim.json.</p>
+<div class="grid" id="scim"></div><p>Restart Jellyfin after saving. Preview imports using the admin endpoint <code>POST /SCIM/Import?dryRun=true</code> before scheduling the task.</p></section>
+<footer><output id="status"></output><small>Restart after changing an active primary store or OAuth settings.</small><br>
+<button id="save" class="primary">Save settings</button><button id="lock">Lock</button></footer>
+</main><strong id="error" role="alert"></strong></body></html>

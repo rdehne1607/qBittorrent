@@ -1,0 +1,10 @@
+[
+  {
+    "uri": "s3://replace-with-your-bucket/torrents",
+    "mount": "/srv/media/torrents",
+    "cache": "/var/cache/media-s3/qbittorrent",
+    "region": "us-east-1",
+    "cacheGiB": 20,
+    "readOnly": false
+  }
+]

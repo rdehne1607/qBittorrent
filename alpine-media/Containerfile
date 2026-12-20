@@ -1,0 +1,13 @@
+FROM docker.io/library/alpine:3.23
+RUN apk add --no-cache ca-certificates tzdata qt6-qtbase qt6-qtbase-sqlite libtorrent-rasterbar libcurl inih inih-inireader pugixml libstdc++ \
+ && mkdir -p /config /downloads /media && chown 1000:1000 /config /downloads /media
+ENV HOME=/config MEDIA_SETTINGS_DIR=/config/media-native
+COPY app/lib/libcurlpp.so* /usr/lib/
+EXPOSE 6881/tcp 6881/udp
+WORKDIR /app
+COPY app/ ./
+LABEL org.opencontainers.image.source="https://github.com/rdehne1607/qBittorrent" \
+      org.opencontainers.image.title="qBittorrent Alpine with native S3 and OAuth"
+USER 1000:1000
+EXPOSE 8080
+ENTRYPOINT ["/app/qbittorrent-nox", "--confirm-legal-notice", "--webui-port=8080"]

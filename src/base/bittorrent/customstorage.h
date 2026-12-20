@@ -42,6 +42,9 @@
 #include <libtorrent/version.hpp>
 
 #include <QHash>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/post.hpp>
+class ObjectStorage;
 #else
 #include <libtorrent/storage.hpp>
 #endif
@@ -61,7 +64,7 @@ std::unique_ptr<lt::disk_interface> customPreadDiskIOConstructor(
 class CustomDiskIOThread final : public lt::disk_interface
 {
 public:
-    explicit CustomDiskIOThread(std::unique_ptr<libtorrent::disk_interface> nativeDiskIOThread);
+    explicit CustomDiskIOThread(lt::io_context &context, std::unique_ptr<libtorrent::disk_interface> nativeDiskIOThread);
 
     lt::storage_holder new_torrent(const lt::storage_params &storageParams, const std::shared_ptr<void> &torrent) override;
     void remove_torrent(lt::storage_index_t storageIndex) override;
@@ -97,7 +100,20 @@ public:
 private:
     void handleCompleteFiles(libtorrent::storage_index_t storage, const Path &savePath);
 
+    lt::io_context &m_context;
     std::unique_ptr<lt::disk_interface> m_nativeDiskIO;
+    std::unique_ptr<boost::asio::thread_pool> m_worker;
+    QHash<lt::storage_index_t, std::shared_ptr<ObjectStorage>> m_objects;
+    QHash<lt::storage_index_t, std::shared_ptr<lt::storage_holder>> m_holders;
+
+    template <typename Job>
+    void submit(Job job)
+    {
+        boost::asio::post(*m_worker, [context = &m_context, job = std::move(job)]() mutable
+        {
+            boost::asio::post(*context, job());
+        });
+    }
 
     struct StorageData
     {

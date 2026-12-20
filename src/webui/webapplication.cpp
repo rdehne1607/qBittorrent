@@ -28,7 +28,11 @@
  */
 
 #include "webapplication.h"
+#include "mediaoauth.h"
 
+#include <QCoreApplication>
+#include "base/bittorrent/s3store.h"
+#include <QJsonObject>
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -38,6 +42,7 @@
 #include <QMimeDatabase>
 #include <QMimeType>
 #include <QNetworkCookie>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QThread>
@@ -182,6 +187,25 @@ namespace
     }
 }
 
+
+void WebApplication::flushStorage()
+{
+    S3Store::request("shutdown", QByteArrayLiteral(""));
+}
+
+bool WebApplication::initializeStorage()
+{
+    const QJsonObject config = QJsonDocument::fromJson(S3Store::request("start", QByteArrayLiteral("qBittorrent"))).object();
+    if (config.contains(u"error"_s)) return false;
+    for (auto it = config.constBegin(); it != config.constEnd(); ++it)
+    {
+        if (it.key().startsWith(u"MEDIA_OAUTH_"))
+            qputenv(it.key().toUtf8().constData(), it.value().toString().toUtf8());
+    }
+
+    return (qEnvironmentVariable("MEDIA_PRIMARY_REQUIRED") != u"1") || config.contains(u"primaryReady"_s);
+}
+
 WebApplication::WebApplication(IApplication *app, QObject *parent)
     : ApplicationComponent(app, parent)
     , m_cacheID {QString::number(Utils::Random::rand(), 36)}
@@ -271,6 +295,8 @@ void WebApplication::translateDocument(QString &data) const
 {
     data.replace(u"${LANG}"_s, m_currentLocale.left(2));
     data.replace(u"${CACHEID}"_s, m_cacheID);
+    data.replace(u"${OAUTH_LOGIN}"_s, qEnvironmentVariableIsEmpty("MEDIA_OAUTH_LOGIN_ID")
+        ? QString() : u"<a href=\"oauth/login\">Sign in with OAuth</a>"_s);
 
     qsizetype i = 0;
     bool found = true;
@@ -711,6 +737,12 @@ void WebApplication::sendFile(const Path &path, const Http::HeaderMap &commonHea
 
 void WebApplication::processRequest(const Http::Request &request, const Http::Environment &env, Http::ResponseWriter &responseWriter)
 {
+    processAuthorizedRequest(request, env, responseWriter, OAuthResult::None);
+}
+
+void WebApplication::processAuthorizedRequest(const Http::Request &request, const Http::Environment &env
+        , Http::ResponseWriter &responseWriter, const OAuthResult result)
+{
     Q_ASSERT(!m_currentSession);
     // clear the 'current session' pointer when the request is processed
     [[maybe_unused]] const auto currentSessionGuard = qScopeGuard([this] { m_currentSession = nullptr; });
@@ -732,7 +764,9 @@ void WebApplication::processRequest(const Http::Request &request, const Http::En
         // CSRF check is skipped for the webroot so that cross-origin hyperlinks to
         // the WebUI succeed; the root document is static and has no side effects.
         const bool isWebRoot = (request.path == u"/") || (request.path == INDEX_HTML);
-        if ((!isUsingApiKey && m_isCSRFProtectionEnabled && !isWebRoot && isCrossSiteRequest(m_request))
+        const bool oauthCallback = (request.path == u"/oauth/callback") && (request.method == u"GET")
+            && !qEnvironmentVariableIsEmpty("MEDIA_OAUTH_LOGIN_ID");
+        if ((!oauthCallback && !isUsingApiKey && m_isCSRFProtectionEnabled && !isWebRoot && isCrossSiteRequest(m_request))
             || (m_isHostHeaderValidationEnabled && !validateHostHeader()))
         {
             throw UnauthorizedHTTPError();
@@ -748,9 +782,94 @@ void WebApplication::processRequest(const Http::Request &request, const Http::En
                 logUntrustedReverseProxy();
         }
 
+        if ((request.path == u"/media-settings") || (request.path == u"/media-settings.js"))
+        {
+            const bool script = request.path == u"/media-settings.js";
+            const bool post = request.method == u"POST";
+            if ((post && script) || (!post && (request.method != u"GET")))
+                throw NotFoundHTTPError();
+
+            const QByteArray body = S3Store::request(post ? "api" : (script ? "script" : "page"),
+                request.posts.value(u"payload"_s).toUtf8());
+            if (body.isEmpty())
+                throw NotFoundHTTPError();
+
+            commonHeaders.insert(Http::HEADER_CACHE_CONTROL, u"no-store"_s);
+            commonHeaders.insert(u"x-frame-options"_s, u"DENY"_s);
+            commonHeaders.insert(Http::HEADER_CONTENT_TYPE, post ? u"application/json"_s
+                : (script ? u"application/javascript"_s : u"text/html; charset=utf-8"_s));
+            responseWriter.setResponse({.status = {200, u"OK"_s}, .headers = commonHeaders, .content = body});
+            return;
+        }
+
+        if ((request.path == u"/oauth/login") && (request.method == u"GET"))
+        {
+            QString cookie;
+            const QString location = MediaOAuth::loginUrl(cookie);
+            if (location.isEmpty())
+                throw NotFoundHTTPError();
+
+            commonHeaders.insert(Http::HEADER_SET_COOKIE, cookie);
+            commonHeaders.insert(u"location"_s, location);
+            commonHeaders.insert(Http::HEADER_CACHE_CONTROL, u"no-store"_s);
+            responseWriter.setResponse({.status = {302, u"Found"_s}, .headers = commonHeaders});
+            return;
+        }
+
+        if (result == OAuthResult::Browser)
+        {
+            sessionStart();
+            setSessionCookie(commonHeaders);
+            commonHeaders.insert(u"location"_s, qEnvironmentVariable("MEDIA_OAUTH_RESOURCE") + u"/");
+            commonHeaders.insert(u"referrer-policy"_s, u"no-referrer"_s);
+            commonHeaders.insert(Http::HEADER_CACHE_CONTROL, u"no-store"_s);
+            responseWriter.setResponse({.status = {302, u"Found"_s}, .headers = commonHeaders});
+            return;
+        }
+
+        if (isUsingApiKey && (result == OAuthResult::None))
+            apiKeySessionInitialize(!apiKeyHeader.isEmpty() ? apiKeyHeader : authData);
+
+        const bool service = isUsingApiKey && apiKeyHeader.isEmpty() && !authData.isEmpty()
+            && request.path.startsWith(API_PATH) && !qEnvironmentVariableIsEmpty("MEDIA_OAUTH_ALLOWED_CLIENTS");
+        if ((result == OAuthResult::None) && !m_currentSession && (oauthCallback || service))
+        {
+            // Resume on the WebUI thread. The connection owns its reply and cancels it on disconnect.
+            const auto resume = [self = QPointer<WebApplication>(this), request, env, &responseWriter, oauthCallback](const bool valid)
+            {
+                if (!self || !valid)
+                {
+                    responseWriter.setResponse({.status = {401, u"Unauthorized"_s}});
+                    return;
+                }
+
+                self->processAuthorizedRequest(request, env, responseWriter, oauthCallback ? OAuthResult::Browser : OAuthResult::Service);
+            };
+            if (oauthCallback)
+            {
+                const QString cookie = parseCookie(request.headers.value(Http::HEADER_COOKIE)).value(u"__Host-qbt-oauth"_s);
+                MediaOAuth::login(&responseWriter, cookie, request.query.value(u"state"_s), request.query.value(u"code"_s), resume);
+            }
+            else
+            {
+                MediaOAuth::authorize(&responseWriter, authData, resume);
+            }
+            return;
+        }
+
         if (isUsingApiKey)
         {
-            apiKeySessionInitialize(!apiKeyHeader.isEmpty() ? apiKeyHeader : authData);
+            if (result == OAuthResult::Service)
+            {
+                // The internal session is never issued to a client. Revalidate every request.
+                m_currentSession = m_sessions.value(m_oauthSessionId);
+                if (!m_currentSession)
+                {
+                    m_oauthSessionId = generateSid();
+                    sessionStartImpl(m_oauthSessionId, WebSessionType::APIKeyBased);
+                }
+            }
+
             if (!m_currentSession)
             {
                 commonHeaders.insert(Http::HEADER_WWW_AUTHENTICATE, BEARER_AUTH_CHALLENGE);

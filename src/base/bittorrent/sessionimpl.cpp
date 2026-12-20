@@ -1836,7 +1836,8 @@ void SessionImpl::initializeNativeSession()
     pack.set_bool(lt::settings_pack::enable_set_file_valid_data, true);
 
     // This is a special case. We use MMap disk IO but tweak it to always fallback to pread/pwrite.
-    if (diskIOType() == DiskIOType::SimplePreadPwrite)
+    const auto storageIO = diskIOType();
+    if (storageIO == DiskIOType::SimplePreadPwrite)
     {
         pack.set_int(lt::settings_pack::mmap_file_size_cutoff, std::numeric_limits<int>::max());
         pack.set_int(lt::settings_pack::disk_write_mode, lt::settings_pack::mmap_write_mode_t::always_pwrite);
@@ -1845,7 +1846,7 @@ void SessionImpl::initializeNativeSession()
 
     lt::session_params sessionParams {std::move(pack), {}};
 #ifdef QBT_USES_LIBTORRENT2
-    switch (diskIOType())
+    switch (storageIO)
     {
     case DiskIOType::Posix:
         sessionParams.disk_io_constructor = customPosixDiskIOConstructor;

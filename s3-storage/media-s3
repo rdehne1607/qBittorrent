@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Run one foreground application with private, supervised S3 media mounts (Linux)."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+MARKER = ".media-s3-store"
+stopping = False
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def nested(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+
+def local(value):
+    path = Path(value)
+    require(path.is_absolute() and path != Path("/") and path.resolve() == path,
+            "Use an absolute, canonical, non-symlink path below /")
+    return path
+
+
+def mounted(path):
+    # Match the actual FUSE mount, not a directory or a parent bind mount.
+    escaped = str(path).replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+    with open("/proc/self/mountinfo", encoding="utf-8") as info:
+        return any(row.split()[4] == escaped and row.split(" - ", 1)[1].split()[0] in ("fuse.rclone", "fuse")
+                   for row in info)
+
+
+class Store:
+    def __init__(self, cfg):
+        require(isinstance(cfg, dict) and not set(cfg) - {"uri", "mount", "cache", "region", "endpoint",
+                "pathStyle", "cacheGiB", "readOnly"}, "Unknown storage setting")
+        uri = urlsplit(cfg["uri"])
+        require(uri.scheme == "s3" and not uri.query and not uri.fragment and
+                re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", uri.netloc) and ".." not in uri.netloc,
+                "Expected s3://bucket/optional-prefix")
+        prefix = uri.path.rstrip("/")
+        require(not prefix or all(p not in ("", ".", "..") and re.fullmatch(r"[a-zA-Z0-9_. -]+", p)
+                                  for p in prefix[1:].split("/")), "Invalid S3 prefix")
+        self.remote = ":s3:" + uri.netloc + prefix
+        endpoint = cfg.get("endpoint", "").rstrip("/")
+        if endpoint:
+            e = urlsplit(endpoint)
+            require(e.hostname and e.username is None and not e.query and not e.fragment and
+                    (e.scheme == "https" or (e.scheme == "http" and e.hostname in ("127.0.0.1", "::1", "localhost"))),
+                    "Endpoint must be HTTPS or loopback HTTP without credentials")
+        self.endpoint = endpoint
+        self.region = cfg.get("region", "us-east-1")
+        require(re.fullmatch(r"[a-zA-Z0-9-]+", self.region), "Invalid region")
+        self.readonly = cfg.get("readOnly", False)
+        pathstyle = cfg.get("pathStyle", bool(endpoint))
+        self.size = cfg.get("cacheGiB", 20)
+        require(type(self.readonly) is bool and type(pathstyle) is bool and type(self.size) is int
+                and 1 <= self.size <= 1048576, "Invalid cache size or boolean")
+        self.path = local(cfg["mount"])
+        self.cache = local(cfg["cache"])
+        self.key = hashlib.sha256((endpoint + "|" + self.remote).encode()).hexdigest()
+        self.flags = ["--config=/dev/null", "--s3-env-auth", "--s3-no-check-bucket", "--s3-directory-markers",
+                      "--s3-region=" + self.region, "--s3-provider=" + ("Other" if endpoint else "AWS"),
+                      "--s3-force-path-style=" + str(pathstyle).lower(), "--contimeout=10s", "--timeout=1m",
+                      "--retries=2", "--low-level-retries=3"]
+        if endpoint:
+            self.flags.append("--s3-endpoint=" + endpoint)
+        self.env = {k: v for k, v in os.environ.items() if k.startswith("AWS_") or k in
+                    ("PATH", "HOME", "USER", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR", "TMPDIR", "XDG_RUNTIME_DIR")}
+        self.process = self.control = self.lock = None
+        self.ready = False
+
+    def run(self, *args, data=None, timeout=90):
+        return subprocess.run(["rclone", *args, *self.flags], input=data, stdout=subprocess.PIPE,
+                              check=True, env=self.env, timeout=timeout).stdout
+
+    def verify(self, initialize=False):
+        marker = self.remote + "/" + MARKER
+        if initialize:
+            require(not self.readonly, "Initialize using an authorized writer")
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / MARKER
+                source.write_text(self.key)
+                self.run("copyto", str(source), marker, "--immutable", "--checksum")
+        require(self.run("cat", marker, "--count=65") == self.key.encode(),
+                "Bucket marker mismatch. Check the configured endpoint, bucket and prefix")
+        self.run("lsf", self.remote, "--max-depth=1", "--include=/" + MARKER)
+        print("Verified", self.remote, flush=True)
+
+    def latest(self):
+        versions = self.run("lsf", self.remote, "--files-only", "--max-depth=1",
+                            "--include=/.media-s3-commit-*").decode().splitlines()
+        versions = [v for v in versions if re.fullmatch(r"\.media-s3-commit-[0-9]{20}-[a-f0-9]{16}", v)]
+        return max(versions, default="")
+
+    def prepare(self):
+        self.verify()
+        self.cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(self.cache.stat().st_uid == os.geteuid() and not self.cache.stat().st_mode & 0o077,
+                "Use a private cache directory owned by the service with mode 0700")
+        self.lock = (self.cache / ".lock").open("a+")
+        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        binding = self.cache / ".store"
+        if binding.exists():
+            require(binding.read_text() == self.key, "Cache belongs to a different S3 location")
+        else:
+            require(not any(p.name != ".lock" for p in self.cache.iterdir()), "Refusing an unbound nonempty cache")
+            binding.write_text(self.key)
+        self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(self.path.stat().st_uid == os.geteuid() and not self.path.stat().st_mode & 0o022,
+                "The data directory must be owned by the service and not writable by other users")
+
+    def start(self):
+        self.prepare()
+        require(not os.path.ismount(self.path) and not mounted(self.path) and not any(self.path.iterdir()),
+                "Mount point must be an empty, unmounted directory")
+        require(not self.latest(), "This prefix contains staged snapshots. Use stage or a different prefix")
+        self.control = tempfile.TemporaryDirectory(prefix="media-s3-", dir="/tmp")
+        self.sock = self.control.name + "/rc.sock"
+        args = ["rclone", "mount", self.remote, str(self.path), *self.vfs_flags()]
+        self.process = subprocess.Popen(args, env=self.env, start_new_session=True)
+        deadline = time.monotonic() + 60
+        while not self.live():
+            require(not stopping and self.process.poll() is None and time.monotonic() < deadline, "S3 mount failed")
+            time.sleep(0.15)
+        require((self.path / MARKER).read_text() == self.key, "Mounted store is not the requested bucket")
+        self.flush()
+        self.ready = True
+
+    def vfs_flags(self):
+        args = [*self.flags, "--cache-dir=" + str(self.cache),
+                "--vfs-cache-mode=full", "--vfs-cache-max-size=" + str(self.size) + "Gi", "--vfs-write-back=0s",
+                "--vfs-cache-min-free-space=1Gi", "--dir-cache-time=10s", "--poll-interval=0",
+                "--umask=077", "--rc", "--rc-addr=unix://" + self.sock]
+        if self.readonly:
+            args.append("--read-only")
+        return args
+
+    def live(self):
+        return self.process.poll() is None and mounted(self.path)
+
+    def flush(self):
+        deadline = time.monotonic() + 180
+        while True:
+            require(self.live(), "Mount lost. Preserve the cache and restart with the same bucket")
+            stats = json.loads(self.run("rc", "--unix-socket", self.sock, "vfs/stats", timeout=15))["diskCache"]
+            if not any(stats[k] for k in ("uploadsQueued", "uploadsInProgress", "erroredFiles", "outOfSpace")):
+                return
+            require(time.monotonic() < deadline, "Pending S3 writes. Keep the cache for recovery")
+            time.sleep(0.5)
+
+    def close(self):
+        try:
+            if self.process is not None:
+                try:
+                    if self.ready:
+                        self.flush()
+                finally:
+                    if self.process.poll() is None:
+                        self.process.terminate()
+                        try:
+                            self.process.wait(timeout=20)
+                        except subprocess.TimeoutExpired:
+                            self.process.kill()
+                            self.process.wait()
+                    if mounted(self.path):
+                        subprocess.run(["fusermount3", "-u", str(self.path)], check=True, timeout=15)
+        finally:
+            if self.control:
+                self.control.cleanup()
+            if self.lock:
+                self.lock.close()
+
+
+class StagedStore(Store):
+    """Private full working copy for systems where FUSE is unavailable."""
+
+    def start(self):
+        self.prepare()
+        require(not mounted(self.path), "Staging needs a local directory")
+        self.binding = self.cache / ".staged"
+        self.version = self.latest()
+        if self.binding.exists():
+            require(self.binding.read_text() == str(self.path) + "\n" + self.version and
+                    (self.path / MARKER).read_text() == self.key, "Staged data is missing or stale. Preserve it and restore to a new path and cache")
+        else:
+            require(not any(self.path.iterdir()), "Restore requires an empty staging directory")
+            remote = self.remote
+            if self.version:
+                remote += "/.media-s3-snapshots/" + self.version
+                require(self.run("cat", remote + "/" + MARKER, "--count=65") == self.key.encode(),
+                        "Committed snapshot is missing or belongs to another storage prefix")
+            args = ["--exclude=/.media-s3-snapshots/**", "--exclude=/.media-s3-commit-*", "--exclude=/" + MARKER]
+            self.run("copy", remote, str(self.path), "--immutable", "--create-empty-src-dirs", *args, timeout=None)
+            self.run("check", remote, str(self.path), "--download", *args, timeout=None)
+            (self.path / MARKER).write_text(self.key)
+            self.record(self.version)
+        self.ready = True
+
+    def record(self, version):
+        temp = self.binding.with_suffix(".new")
+        temp.write_text(str(self.path) + "\n" + version)
+        temp.replace(self.binding)
+
+    def live(self):
+        return self.ready and (self.path / MARKER).read_text() == self.key
+
+    def commit(self):
+        require(self.live() and self.latest() == self.version, "Staging conflict. Local files retained")
+        require(not self.readonly, "Staging needs a private writable prefix")
+        require(not any(p.is_symlink() or (not p.is_dir() and not p.is_file()) for p in self.path.rglob("*")),
+                "Staged storage supports regular files and directories only")
+        require(not any(self.path.glob(".media-s3-commit-*")) and not (self.path / ".media-s3-snapshots").exists(),
+                "Reserved storage names in staged files")
+        version = f".media-s3-commit-{time.time_ns():020d}-{secrets.token_hex(8)}"
+        require(version > self.version, "Clock moved backwards")
+        remote = self.remote + "/.media-s3-snapshots/" + version
+        self.run("copy", str(self.path), remote, "--immutable", "--create-empty-src-dirs", timeout=None)
+        self.run("check", str(self.path), remote, "--download", timeout=None)
+        require(self.latest() == self.version, "Concurrent writer. Staged files retained")
+        self.run("rcat", self.remote + "/" + version, data=self.key.encode())
+        self.record(version)
+
+
+def load(path, staged=False):
+    config = json.loads(Path(path).read_text())
+    require(isinstance(config, list) and config, "Expected a nonempty JSON array of mounts")
+    factory = StagedStore if staged else Store
+    stores = [factory(row) for row in config]
+    require(not staged or not any(s.readonly for s in stores), "Staging needs a private writable prefix")
+    paths = [path for store in stores for path in (store.path, store.cache)]
+    for i, path in enumerate(paths):
+        require(not any(nested(path, other) for other in paths[:i]), "Mount and cache paths must be separate")
+    for i, store in enumerate(stores):
+        for other in stores[:i]:
+            require(store.endpoint != other.endpoint or not nested(Path(store.remote), Path(other.remote)),
+                    "Overlapping bucket prefixes in one application")
+    return stores
+
+
+def stop(*_):
+    global stopping
+    stopping = True
+
+
+def supervise(stores, command):
+    require(command, "Specify the foreground application after run")
+    staged = isinstance(stores[0], StagedStore)
+    require(staged or Path("/dev/fuse").exists() and shutil.which("fusermount3"), "Linux FUSE 3 and /dev/fuse are required")
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for store in stores:
+            stack.callback(store.close)
+            store.start()
+        require(not stopping and all(s.live() for s in stores), "Storage unavailable at startup")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "RCLONE_"))}
+        child = subprocess.Popen(command, start_new_session=True, env=env)
+        try:
+            while child.poll() is None and not stopping:
+                require(all(s.live() for s in stores), "S3 mount lost. Stopping application")
+                time.sleep(0.25)
+        finally:
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    child.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+        status = child.returncode
+        if staged and status == 0:
+            for store in stores:
+                store.commit()
+        return status
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config")
+    parser.add_argument("action", choices=["init", "check", "import", "run", "stage"])
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    stores = load(args.config, args.action == "stage")
+    if args.action in ("run", "stage"):
+        return supervise(stores, args.args)
+    if args.action == "import":
+        require(len(stores) == 1 and not stores[0].readonly and len(args.args) == 1, "Import needs one writable store and one source")
+        source = local(args.args[0])
+        store = stores[0]
+        require(source.is_dir() and not (source / MARKER).exists() and not nested(source, store.cache)
+                and not nested(source, store.path) and not mounted(store.path), "Unsafe or mounted import source or target")
+        store.verify()
+        require(not store.latest() and not any(source.glob(".media-s3-commit-*")) and
+                not (source / ".media-s3-snapshots").exists(), "Import is only for an initial dataset")
+        store.run("copy", str(source), store.remote, "--immutable", "--checksum", "--create-empty-src-dirs", timeout=None)
+        store.run("check", str(source), store.remote, "--one-way", "--download", timeout=None)
+    else:
+        require(not args.args, "Unexpected arguments")
+        for store in stores:
+            store.verify(args.action == "init")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print("media-s3:", error, file=sys.stderr)
+        sys.exit(1)

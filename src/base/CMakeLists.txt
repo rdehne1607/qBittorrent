@@ -314,3 +314,5 @@ if (PLUGINS)
             plugins/pluginversion.h
     )
 endif()
+
+include(Minio.cmake)
