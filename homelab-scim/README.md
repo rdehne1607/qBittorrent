@@ -1,0 +1,13 @@
+# Application-local SCIM
+
+This module runs inside the application process. It adds its own user and group model on the application's existing configuration filesystem. It has no network client, central directory dependency, access to other applications' accounts or forwarding middleware.
+
+Set SCIM_APP to the lowercase application instance name and SCIM_TOKEN to a unique random provisioning credential of at least 32 characters. Leave SCIM_APP unset to disable the module. Use one writer per configuration volume. SCIM_ROOT defaults to /config. Store this directory on persistent private storage and include its .scim directory in backups. Restrict incoming TCP 8787 (18787 on Bookshelf, whose web port is 8787) to the identity provider. Use a protected cluster network or internal TLS for the HTTP endpoint. Never publish this port. For Shoko, SHOKARR_SCIM_TOKEN enables a separate plugin directory and port 8788 with a different credential.
+
+The Keycloak SCIM outbound provider uses /scim/v2 as the base URL, a dedicated bearer credential, username as userName and the immutable subject as externalId. Use an opt-in group per application, sync its group membership, and set deprovisionAction to deactivate. Provision the group before adding members. The implementation supports Users, Groups, ServiceProviderConfig, equality filters, paging, create, replace, ordered patches and delete. Unknown members and identity reassignment are rejected. Updates replace a single small JSON document atomically. This is a household-scale implementation of the provider's SCIM subset.
+
+An active SCIM identity is a provisioning record. It does not grant a cookie, generate a password, replace local accounts or convert human users into OAuth service clients. Disabling a record has no effect on independent local logins. Existing application permissions, API tokens, administrator accounts and machine-to-machine OAuth checks remain in force. No SCIM role can grant administrator access. The Shokarr plugin can report active membership counts from its own directory to a Shoko administrator.
+
+## Build
+
+Run compile.sh with a C++17 compiler, curl and sha256sum in an x86-64 environment matching the target libc. It verifies the two header dependencies and runs the model tests. The resulting directory.so uses cpp-httplib (MIT) and nlohmann/json (MIT). Keep both license notices with redistributed binaries. The .NET loader targets .NET 10. The Python entry point requires a PID 1 application process. For qBittorrent build the patched application before layering the library. Test auth, create, membership, disable and delete with a disposable configuration before installing any image.
