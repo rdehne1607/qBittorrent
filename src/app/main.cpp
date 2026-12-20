@@ -28,6 +28,7 @@
  */
 
 #include <QtSystemDetection>
+#include <QLibrary>
 
 #include <chrono>
 #include <cstdlib>
@@ -186,6 +187,16 @@ int main(int argc, char *argv[])
     adjustLocale();
     adjustFileDescriptorLimit();
 #endif
+
+    // Keep the optional provisioning module in this process for its entire lifetime.
+    QLibrary directory(QStringLiteral("/opt/scim/directory.so"));
+    if (qEnvironmentVariableIsSet("SCIM_APP"))
+    {
+        directory.setLoadHints(QLibrary::PreventUnloadHint);
+        const auto start = reinterpret_cast<int (*)()>(directory.resolve("StartDirectory"));
+        if (!start || start() != 0)
+            return EXIT_FAILURE;
+    }
 
     // `app` must be declared out of try block to allow display message box in case of exception
     std::unique_ptr<Application> app;
