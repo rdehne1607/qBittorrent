@@ -38,7 +38,8 @@ fi
 podman exec -i "$builder" sh <alpine-media/compile.sh
 case $app in
     qBittorrent)
-        podman exec "$builder" sh -ec 'strip build/qbittorrent-nox;tar cf - -C build qbittorrent-nox -C /tmp/pkg lib' | tar xf - -C "$out";;
+        podman exec "$builder" sh -ec 'strip build/qbittorrent-nox;cd build;tar cf - qbittorrent-nox' | tar xf - -C "$out"
+        podman exec "$builder" sh -ec 'cd /tmp/pkg;tar cf - lib' | tar xf - -C "$out";;
     Bazarr|sabnzbd)
         podman exec "$builder" tar cf - venv "$app" | tar xf - -C "$out"
         if [[ $app == Bazarr ]];then cp -a frontend/build "$out/Bazarr/frontend/";fi;;
